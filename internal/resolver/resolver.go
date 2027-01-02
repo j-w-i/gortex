@@ -520,7 +520,7 @@ type Resolver struct {
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
-	neluaByBase          map[string][]graph.FileNodeIdentity
+	luaByBase            map[string][]graph.FileNodeIdentity
 	buildPendingDirIndex func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
@@ -569,7 +569,7 @@ type Resolver struct {
 	depContractSource func(repoPrefixes []string) iter.Seq[graph.RepoNodeIdentity]
 	// reachableDirsByFile maps caller-file ID → set of directories
 	// reachable from that file (own dir ∪ directories of files reached
-	// via EdgeImports). Populated once at the start of ResolveAll/
+	// via EdgeImports ∪ tagged exact file paths). Populated once at the start of ResolveAll/
 	// ResolveFile; consulted by resolveMethodCall to drop candidates
 	// that live in packages the caller doesn't import. Without this,
 	// the name-only fallback picks an arbitrary alphabetically-first
@@ -779,6 +779,11 @@ type Resolver struct {
 	csharpNSByFile map[string]csharpFileNS
 	csharpNSMu     sync.RWMutex
 
+	// javaImportsByFile memoises the types that each Java file imports one by
+	// one. It lives as long as csharpNSByFile, under the same lock. See
+	// java_import_narrow.go.
+	javaImportsByFile map[string]map[string]string
+
 	// csharpGlobalByDir maps a compilation-unit key (nearest-ancestor
 	// csproj directory, else the declaring file's directory) to the
 	// namespaces its files' `global using` directives import;
@@ -822,6 +827,8 @@ type Resolver struct {
 	// single-file index path. nil on every batch/whole-graph pass.
 	incrementalSkip      map[string]struct{}
 	incrementalTerminals map[graph.EdgeIdentity]*graph.Edge
+	// carryOverFiles: see SetCarryOverFiles. Same lifetime as incrementalSkip.
+	carryOverFiles map[string]struct{}
 	// phpDispatchFiles, when set, limits a PHP override-dispatch pass to
 	// calls recorded in those files. A deletion importer is re-resolved
 	// without the whole-graph tail, and its untyped calls have to fan out
@@ -2106,6 +2113,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	// Fresh placeholder-source census per pass while retaining any deferred
 	// repoints a prior refused write left unapplied.
 	r.placeholderSrcIdx.beginPass()
+	r.placeholderSrcIdx.passRepos = nil
 
 	// Drain any prior refused placeholder repoints (first) and cross-package
 	// guard reverts (second) BEFORE scanning pending edges or running deferred
@@ -3357,17 +3365,9 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 		return resolveError(err)
 	}
 
-	// Lua / Luau `require(...)` binding. Same settle window as the relative
-	// imports above; resolveRelativeImports never touches Lua, so this lands
-	// the Lua module/instance requires onto their indexed file nodes.
-	r.resolveLuaRequires()
-	if tailWriteRefused {
-		total.WriteRefused = true
-		return resolveError(fmt.Errorf("%w: lua requires", ErrReindexWriteRefused))
-	}
 	// Godot `res://` binding — scene `[ext_resource]` references and
-	// GDScript `preload(...)`. Same settle window and the same path-suffix
-	// net as the Lua requires above.
+	// GDScript `preload(...)`. Same settle window as the relative imports
+	// above, and the same kind of path-suffix net as Lua requires have.
 	r.resolveGodotResPaths()
 	ld2 := time.Now()
 	if tailWriteRefused {
@@ -3659,13 +3659,13 @@ func (r *Resolver) scopedFiles() []string {
 //   - lastDirIndex keys on the last path component of that directory
 //     so an import of "logger" matches any file under .../logger/.
 func (r *Resolver) buildDirIndexes() {
-	r.neluaByBase = nil
+	r.luaByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.pythonInitMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
-		r.indexNeluaModule(file)
+		r.indexLuaModule(file)
 		r.dirIndex[dir] = append(r.dirIndex[dir], file)
 		last := lastPathComponent(dir)
 		if last != "" && last != dir {
@@ -3685,7 +3685,7 @@ func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
 	r.pythonInitMemo = nil
-	r.neluaByBase = nil
+	r.luaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
 }
@@ -3967,6 +3967,7 @@ func (r *Resolver) clearLookupCache() {
 	r.rustExamples.Clear()
 	r.csharpNSMu.Lock()
 	r.csharpNSByFile = nil
+	r.javaImportsByFile = nil
 	r.csharpNSMu.Unlock()
 }
 
@@ -3988,6 +3989,7 @@ func (r *Resolver) clearCSharpVisibilityCaches() {
 	r.csharpGlobalByDir = nil
 	r.csharpProjDirs = nil
 	r.csharpNSByFile = nil
+	r.javaImportsByFile = nil
 	r.csharpTypeNodesByName = nil
 	r.csharpAncestorsByType = nil
 	r.csharpMemberNamesByType = nil
@@ -5721,6 +5723,69 @@ func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, declared []n
 	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats, detached...)
 }
 
+// SetCarryOverFiles names the files of the next pass whose references the
+// incoming leg leaves as the outgoing leg did when they are on the skip list:
+// files read again with the bytes they were indexed with, whose open
+// references nothing in the file itself can have changed. nil clears it.
+func (r *Resolver) SetCarryOverFiles(paths []string) {
+	r.carryOverFiles = nil
+	if len(paths) == 0 {
+		return
+	}
+	r.carryOverFiles = make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		r.carryOverFiles[path] = struct{}{}
+	}
+}
+
+// carryOverChangedKeys returns the stub keys whose declarations the pass's
+// files changed, added or removed, against the prior declaration surfaces, or
+// nil when no carry-over file is named or the pass's files are not known. A
+// carry-over file has its indexed bytes, so its declarations count as
+// unchanged (their digests can still differ by metadata a pass adds); another
+// file without prior evidence counts every key it declares, and a file with
+// evidence outside the pass (deleted) every key it declared.
+func (r *Resolver) carryOverChangedKeys() map[string]struct{} {
+	if len(r.carryOverFiles) == 0 || len(r.incomingFiles) == 0 || r.graph == nil {
+		return nil
+	}
+	nodesByFile := r.graph.GetFileNodesByPaths(r.incomingFiles)
+	changed := make(map[string]struct{})
+	read := make(map[string]struct{}, len(r.incomingFiles))
+	for _, path := range r.incomingFiles {
+		read[path] = struct{}{}
+		if _, same := r.carryOverFiles[path]; same {
+			continue
+		}
+		current := DeclarationSurfaceOf(nodesByFile[path])
+		prior, known := r.priorDeclarations[path]
+		if !known {
+			for key := range current {
+				changed[key] = struct{}{}
+			}
+			continue
+		}
+		for key, digest := range current {
+			if before, had := prior[key]; !had || before != digest {
+				changed[key] = struct{}{}
+			}
+		}
+		for key := range prior {
+			if _, still := current[key]; !still {
+				changed[key] = struct{}{}
+			}
+		}
+	}
+	for path, prior := range r.priorDeclarations {
+		if _, ok := read[path]; !ok {
+			for key := range prior {
+				changed[key] = struct{}{}
+			}
+		}
+	}
+	return changed
+}
+
 // resolveIncomingStubEdgesLocked is resolveIncomingStubKeysLocked over a
 // caller-supplied incoming-edge batch, for callers that already materialized
 // the frontier (the names-pass probe). Caller holds r.mu.
@@ -5754,72 +5819,123 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 		incoming = append(incoming, inByStub[key]...)
 	}
 	r.prefetchImportEdges(incoming, nil)
+	attempt := func(key string, edge *graph.Edge, calls *calleeIndex) {
+		oldKind := edge.Kind
+		attempted++
+		stashed, prevTo := restubStash(edge)
+		former := len(graph.FormerTargets(edge)) > 0
+		oldTo, changed := r.resolveEdge(edge, stats)
+		if calls != nil {
+			open := bindDataflowCalleeEdge(edge, calls)
+			if open == "" && stashed {
+				open = rebindSharedLineArgument(edge, prevTo, calls)
+			}
+			if open != "" {
+				oldTo, changed = open, true
+				stats.Unresolved--
+				stats.Resolved++
+			}
+		}
+		followed := linkedByMemory(edge, stashed, former)
+		// Restore the provenance the restub stashed when the stub rebound
+		// to the same target it had before the re-parse.
+		restored := graph.RestoreRestubProvenance(edge)
+		if stashed && edge.To != prevTo && stats.changedKeys != nil {
+			stats.changedKeys[key] = struct{}{}
+		}
+		switch {
+		case changed:
+			stats.noteBound(edge)
+			roundTrip := stashed && prevTo != "" && prevTo == edge.To
+			// A binding to the module's file, or to a name outside the
+			// graph, says nothing about the declaration it waits for.
+			declaration := !graph.IsUnresolvedTarget(edge.To) && !graph.IsStub(edge.To) && strings.Contains(edge.To, "::")
+			if !roundTrip && declaration && edge.FilePath != "" {
+				if stats.ReboundFiles == nil {
+					stats.ReboundFiles = make(map[string]struct{})
+				}
+				stats.ReboundFiles[edge.FilePath] = struct{}{}
+			}
+			reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
+			jobs = append(jobs, reindexJob{
+				edge:       edge,
+				oldTo:      oldTo,
+				oldKind:    oldKind,
+				newTo:      edge.To,
+				kind:       edge.Kind,
+				confidence: edge.Confidence,
+				origin:     edge.Origin,
+				// The re-parse parked this reference and it bound back to
+				// the very target it held: the binding, its caller's file
+				// and the target's file are the ones the whole index
+				// already judged, so the guard must not judge it again
+				// on the restub's bare-name placeholder — a whole index
+				// never sees that placeholder (it resolves the
+				// extractor's own, often import-pinned, target).
+				restubRoundTrip: roundTrip || followed,
+				parentRebind:    !roundTrip && concreteParentBinding(edge),
+			})
+		case restored:
+			// Persist an in-place provenance restore even when To is unchanged.
+			reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
+		case stashed:
+			// The reference stays unresolved. RestoreRestubProvenance
+			// dropped the transient stash keys in place; persist that, or
+			// the row keeps restub bookkeeping a whole index never writes.
+			// Only the stash keys are persisted: an unresolved edge keeps
+			// the provenance the restub cleared.
+			reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
+		}
+	}
+	type argument struct {
+		key  string
+		edge *graph.Edge
+	}
+	var arguments []argument
+	changedKeys := r.carryOverChangedKeys()
 	for _, key := range stubKeys {
 		for _, edge := range inByStub[key] {
 			if edge == nil || !graph.IsUnresolvedTarget(edge.To) {
 				continue
 			}
-			oldKind := edge.Kind
-			attempted++
-			stashed, prevTo := restubStash(edge)
-			former := len(graph.FormerTargets(edge)) > 0
-			oldTo, changed := r.resolveEdge(edge, stats)
-			followed := linkedByMemory(edge, stashed, former)
-			// Restore the provenance the restub stashed when the stub rebound
-			// to the same target it had before the re-parse.
-			restored := graph.RestoreRestubProvenance(edge)
-			if stashed && edge.To != prevTo && stats.changedKeys != nil {
-				stats.changedKeys[key] = struct{}{}
-			}
-			switch {
-			case changed:
-				stats.noteBound(edge)
-				roundTrip := stashed && prevTo != "" && prevTo == edge.To
-				// A binding to the module's file, or to a name outside the
-				// graph, says nothing about the declaration it waits for.
-				declaration := !graph.IsUnresolvedTarget(edge.To) && !graph.IsStub(edge.To) && strings.Contains(edge.To, "::")
-				if !roundTrip && declaration && edge.FilePath != "" {
-					if stats.ReboundFiles == nil {
-						stats.ReboundFiles = make(map[string]struct{})
-					}
-					stats.ReboundFiles[edge.FilePath] = struct{}{}
+			// The outgoing leg of this pass kept a reference of one of its own
+			// files open as a carry-over: open before the save, with the same
+			// shape and no name declared anew. The incoming leg leaves it so as
+			// well when nothing in the pass changed a declaration of its name.
+			// Its file's imports may be bound only by that leg, after the
+			// reachability this leg reads was taken, so a name-only pick here
+			// could see one candidate where a fresh index sees several.
+			if _, own := r.carryOverFiles[edge.FilePath]; own && changedKeys != nil && r.incrementalSkipped(edge) {
+				if _, changed := changedKeys[key]; !changed {
+					continue
 				}
-				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: oldTo, OldKind: oldKind})
-				jobs = append(jobs, reindexJob{
-					edge:       edge,
-					oldTo:      oldTo,
-					oldKind:    oldKind,
-					newTo:      edge.To,
-					kind:       edge.Kind,
-					confidence: edge.Confidence,
-					origin:     edge.Origin,
-					// The re-parse parked this reference and it bound back to
-					// the very target it held: the binding, its caller's file
-					// and the target's file are the ones the whole index
-					// already judged, so the guard must not judge it again
-					// on the restub's bare-name placeholder — a whole index
-					// never sees that placeholder (it resolves the
-					// extractor's own, often import-pinned, target).
-					restubRoundTrip: roundTrip || followed,
-					parentRebind:    !roundTrip && concreteParentBinding(edge),
-				})
-			case restored:
-				// Persist an in-place provenance restore even when To is unchanged.
-				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
-			case stashed:
-				// The reference stays unresolved. RestoreRestubProvenance
-				// dropped the transient stash keys in place; persist that, or
-				// the row keeps restub bookkeeping a whole index never writes.
-				// Only the stash keys are persisted: an unresolved edge keeps
-				// the provenance the restub cleared.
-				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
 			}
+			if isMethodArgument(edge) {
+				arguments = append(arguments, argument{key, edge})
+				continue
+			}
+			attempt(key, edge, nil)
 		}
 	}
 	legs.lap("resolve_edges")
 	reindexBatch = r.linkOpenRustPathCalls(incoming, reindexBatch, stats)
 	legs.lap("rust_path_calls")
 	r.applyIncrementalReindexesLocked(reindexBatch, jobs, stats)
+	if len(arguments) > 0 && !stats.WriteRefused {
+		// They wait under the name of their call, and go where it goes once
+		// the guard has judged it.
+		calls := newCalleeIndex()
+		for _, edge := range incoming {
+			if edge != nil && (edge.Kind == graph.EdgeCalls || edge.Kind == graph.EdgeReferences) {
+				calls.indexCallSite(edge)
+			}
+		}
+		bound := len(reindexBatch)
+		for _, arg := range arguments {
+			attempt(arg.key, arg.edge, calls)
+		}
+		r.applyIncrementalReindexesLocked(reindexBatch[bound:], nil, stats)
+	}
 	// The outgoing leg leaves a reference that was unresolved before the save
 	// to this one. Move the copies that start at its placeholder here too.
 	if !stats.WriteRefused {
@@ -5971,6 +6087,27 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	// Resolution processes the edge now, whichever path binds it or leaves
 	// it unresolved: it no longer waits as a parked reference.
 	graph.ClearParkedPrevTo(e)
+	// A reference parked off a re-export keeps the re-export's stamps while
+	// it waits (graph.PyReexportWaits), so a save that puts the re-export
+	// back finds it (#3062). A bind through re-exports stamps its own; a bind
+	// to a definition any other way drops them.
+	if via, ok := e.Meta[graph.PyReexportViaMeta].(string); ok && graph.IsUnresolvedTarget(e.To) {
+		stub := e.Meta[graph.PyReexportStubMeta]
+		delete(e.Meta, graph.PyReexportViaMeta)
+		delete(e.Meta, graph.PyReexportStubMeta)
+		defer func() {
+			if !graph.PyReexportWaits(e.To) {
+				return
+			}
+			if e.Meta == nil {
+				e.Meta = make(map[string]any, 2)
+			}
+			e.Meta[graph.PyReexportViaMeta] = via
+			if stub != nil {
+				e.Meta[graph.PyReexportStubMeta] = stub
+			}
+		}()
+	}
 	var priorBinding, priorModule string
 	if e.Meta != nil {
 		if v, ok := e.Meta[graph.JSPendingBindingMeta]; ok {
@@ -6112,6 +6249,11 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		stats.Unresolved++
 	case strings.HasPrefix(target, "rust_assert_arc/"):
 		// Only the Rust scope pass can prove the standard Arc receiver.
+		stats.Unresolved++
+	case isMethodArgument(e):
+		// The edge starts at the argument, so what follows would take the
+		// argument for the caller. bindDataflowCalleeRefs sends it where the
+		// call at its site goes.
 		stats.Unresolved++
 	case strings.HasPrefix(target, "*."):
 		// Method call or method-value reference (e.g. h.handleHealth)
@@ -6422,21 +6564,23 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Unresolved++
 		return
 	}
-	if isNeluaRequire(e) {
-		// Resolve before the call guard builds its import closure, including
-		// on incremental saves where no whole-graph Lua pass runs.
+	if nelua := isNeluaRequire(e); nelua || isLuaRequireEdge(e) {
+		// Resolve before the call guard builds its import closure, on a save
+		// and on a whole index alike.
 		r.ensurePendingDirIndex()
-		if target := r.resolveNeluaRequire(e.From, r.callerRepoPrefix(e), importPath); target != "" {
+		repo := r.callerRepoPrefix(e)
+		var target string
+		if nelua {
+			target = r.resolveNeluaRequire(e.From, repo, importPath)
+		} else {
+			target = r.resolveLuaRequire(e, repo, importPath)
+		}
+		if target != "" {
 			e.To, e.Origin = target, graph.OriginASTResolved
 			stats.Resolved++
 		} else {
 			stats.Unresolved++
 		}
-		return
-	}
-	if isLuaRequireEdge(e) {
-		// resolveLuaRequires owns this one; see the note on the helper.
-		stats.Unresolved++
 		return
 	}
 	callerRepo := r.callerRepoPrefix(e)
@@ -6494,9 +6638,9 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Resolved++
 		return
 	}
-	if target, _ := e.Meta[graph.MarkdownPathLinkMeta].(string); target != "" {
-		// A Markdown path names a file, never a package, so the name cascade below must not bind it.
-		if to := markdownLinkTarget(r.cachedGetNode, callerFile, callerRepo, target); to != "" {
+	if target := graph.RelativeFileLinkTarget(e.Meta); target != "" {
+		// An exact relative path names a file, never a package.
+		if to := relativeFileLinkTarget(r.cachedGetNode, callerFile, callerRepo, target); to != "" {
 			e.To = to
 			stats.Resolved++
 			return
@@ -6852,10 +6996,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// A restubbed C# using-static bind keeps its tag through the restub;
 	// the tier re-stamps it on a rebind, and nothing else may inherit it.
 	csharpDropStaleUsingStaticTag(e)
-	// A C# simple name the caller's own declaration space binds (local
-	// function, delegate parameter, local) is that binding, which no tier
+	// A C# or Go simple name the caller's own declaration space binds (local
+	// function, parameter, local) is that binding, which no tier
 	// below can point at — the stub stays, honestly unresolved.
-	if csharpLocalShadowed(e) {
+	if localShadowed(e) {
 		stats.Unresolved++
 		return
 	}
@@ -6954,10 +7098,16 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
-	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
+	if pick, open, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID
-		e.Origin = graph.OriginASTResolved
-		e.Confidence = 0.9
+		if !open {
+			e.Origin = graph.OriginASTResolved
+			e.Confidence = 0.9
+		} else if graph.OriginRank(graph.LastLink(e).Origin) <= graph.OriginRank(graph.OriginASTResolved) {
+			// Without an origin, as in stampLocalFunctionPick. It may have had one
+			// while there was a single version.
+			graph.RegainTarget(e, graph.FormerTarget{ID: pick.ID})
+		}
 		if e.Meta == nil {
 			e.Meta = map[string]any{}
 		}
@@ -7491,6 +7641,13 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 		candidates = narrowed
 	}
 
+	// Java: an import of exactly this name decides. The type it names may be
+	// outside the repository, and then no candidate is left.
+	if candidates = r.javaKeepImportedType(e, name, candidates); len(candidates) == 0 {
+		stats.Unresolved++
+		return
+	}
+
 	// Land the edge on the canonical type/interface definition (real,
 	// exported, top-level, non-test), preferring same-package only as a
 	// tiebreak. See bestTypeCandidate / resolveTypeRef for the rationale:
@@ -7569,6 +7726,13 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		candidates = narrowed
 	}
 
+	// Java: an import of exactly this name decides. The type it names may be
+	// outside the repository, and then no candidate is left.
+	if candidates = r.javaKeepImportedType(e, name, candidates); len(candidates) == 0 {
+		stats.Unresolved++
+		return
+	}
+
 	if spec, _ := e.Meta[graph.ParentImportMeta].(string); spec != "" && len(candidates) > 1 {
 		if narrowed := r.importedParentTypes(e.FilePath, callerRepo, spec, candidates); len(narrowed) > 0 {
 			candidates = narrowed
@@ -7579,6 +7743,35 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		e.To = parent.ID
 		stats.Resolved++
 		return
+	}
+
+	// A bare Go parent can only name a type of the caller's package (or one
+	// exported by a dot-imported package). In particular, p and p_test may
+	// share a directory, but the latter cannot refer to p's type without a
+	// qualifier; leave the edge open when that declaration is absent.
+	if e.Meta[graph.GoBareParentMeta] == true && strings.HasSuffix(e.FilePath, ".go") {
+		if callerPkg := r.goPackageForEdge(e); callerPkg != "" {
+			var visible []*graph.Node
+			for _, c := range candidates {
+				if c.Kind != graph.KindType && c.Kind != graph.KindInterface {
+					continue
+				}
+				targetDir, targetPkg := r.dirFor(c.FilePath), r.goPackageForNode(c)
+				if targetDir == callerDir && !goPackagesConflict(callerPkg, targetPkg) {
+					visible = append(visible, c)
+					continue
+				}
+				if isExportedGoName(name) && !goExternalTestPackage(c.FilePath, targetPkg) &&
+					r.goFileDotImportsDir(e.FilePath, targetDir) {
+					visible = append(visible, c)
+				}
+			}
+			if len(visible) == 0 {
+				stats.Unresolved++
+				return
+			}
+			candidates = visible
+		}
 	}
 
 	// Land the edge on the canonical type/interface definition. The
@@ -7769,6 +7962,9 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
+	if r.resolveLuaModuleCall(e, methodName, stats) {
+		return
+	}
 	if pythonBuiltinReceiverCall(e) {
 		if !r.applyBuiltinIfKnown(e, methodName, stats) {
 			stats.Unresolved++
@@ -7818,6 +8014,15 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		}
 		return
 	}
+	if target := r.rubyRequiredReceiver(e, methodName); target != nil {
+		e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTInferred, 0.8
+		stats.Resolved++
+		return
+	}
+	if r.rubyCoreReceiverWithoutOwner(e) {
+		stats.Unresolved++
+		return
+	}
 	// Same-repo gate first: the per-repo Resolver never resolves a
 	// method call across a repo boundary by name. A cross-repo method
 	// call is left unresolved for CrossRepoResolver, which carries the
@@ -7836,6 +8041,10 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		return
 	}
 	if r.resolveKotlinImport(e, rawCandidates, stats) {
+		return
+	}
+
+	if r.resolveCppTemporaryCall(e, rawCandidates, stats) {
 		return
 	}
 
@@ -7918,6 +8127,11 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	typeHasMethod := false
 	if constructed := r.goConstructedType(e); constructed != "" {
 		receiverType = constructed
+	} else if goStdlibReceiver(e) {
+		if !r.applyBuiltinIfKnown(e, methodName, stats) {
+			stats.Unresolved++
+		}
+		return
 	}
 
 	// If we have a type hint, try exact type match first. These passes scan
@@ -8452,7 +8666,11 @@ func (r *Resolver) buildReachabilityIndex() {
 	// Seed with each indexed file's own directory, and memoise the per-file
 	// dir so filterByReachability never recomputes filePathDir per edge.
 	dirByPath := make(map[string]string)
+	var rubyFiles []string
 	seedFile := func(file graph.FileNodeIdentity) {
+		if file.Language == "ruby" {
+			rubyFiles = append(rubyFiles, file.FilePath)
+		}
 		dir := filePathDir(file.FilePath)
 		dirByPath[file.FilePath] = dir
 		addDir(file.ID, dir)
@@ -8494,7 +8712,19 @@ func (r *Resolver) buildReachabilityIndex() {
 		placements = graph.NodePlacementsByIDs(r.graph, idList)
 	}
 
+	fileLinks, ordinaryFiles := r.fileLinkOnlyTargets(rubyFiles)
+	for file, hints := range ordinaryFiles {
+		for _, hint := range hints {
+			addDir(file, hint)
+		}
+	}
 	for _, e := range imports {
+		if exact := fileLinks[e.FilePath][e.To]; exact != "" {
+			if exact != exactFileReachabilityPrefix {
+				addDir(e.From, exact)
+			}
+			continue
+		}
 		var importedDir string
 		switch {
 		case graph.IsUnresolvedTarget(e.To) && strings.HasPrefix(graph.UnresolvedName(e.To), "import::"):
@@ -8672,8 +8902,11 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 			// answer — fallback results are never retained.
 			stats.fallback = true
 			projected = r.legacyImportTargetsByFile(projectFiles)
-		} else if adjacency != nil {
-			// Retain raw projections for every projected file, including
+		} else {
+			r.filterFileLinkReachability(projected, sources)
+		}
+		if complete && adjacency != nil {
+			// Retain filtered reachability projections for every projected file, including
 			// ones absent from the result map — known-empty is knowledge
 			// too, else importless files re-project forever.
 			for _, filePath := range projectFiles {
@@ -8691,7 +8924,7 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 	targetSet := make(map[string]struct{})
 	for _, filePath := range missingFiles {
 		for _, targetID := range importsByFile[filePath] {
-			if !graph.IsUnresolvedTarget(targetID) &&
+			if !strings.HasPrefix(targetID, exactFileReachabilityPrefix) && !graph.IsUnresolvedTarget(targetID) &&
 				!strings.HasPrefix(targetID, "external::") &&
 				!graph.IsStdlibStub(targetID) &&
 				!strings.HasPrefix(targetID, "dep::") {
@@ -8714,6 +8947,8 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 		for _, targetID := range importsByFile[filePath] {
 			var importedDir string
 			switch {
+			case strings.HasPrefix(targetID, exactFileReachabilityPrefix):
+				importedDir = targetID
 			case graph.IsUnresolvedTarget(targetID) && strings.HasPrefix(graph.UnresolvedName(targetID), "import::"):
 				stable = false
 				if !r.ensurePendingDirIndex() {
@@ -8772,11 +9007,26 @@ func (r *Resolver) legacyImportTargetsByFile(filePaths []string) map[string][]st
 	byNode := r.graph.GetOutEdgesByNodeIDs(allNodeIDs)
 	out := make(map[string][]string, len(filePaths))
 	for _, filePath := range filePaths {
+		exactTargets := map[string]string{}
+		ordinary := map[string]bool{}
 		for _, id := range idsByFile[filePath] {
 			for _, edge := range byNode[id] {
 				if edge != nil && edge.Kind == graph.EdgeImports {
-					out[filePath] = append(out[filePath], edge.To)
+					if exact := r.exactFileReachability(edge, filePath); exact != "" {
+						exactTargets[edge.To] = exact
+					} else {
+						ordinary[edge.To] = true
+						out[filePath] = append(out[filePath], edge.To)
+						if hint := r.ordinaryRubyFileReachability(edge, filePath); hint != "" {
+							out[filePath] = append(out[filePath], hint)
+						}
+					}
 				}
+			}
+		}
+		for target, exact := range exactTargets {
+			if !ordinary[target] && exact != exactFileReachabilityPrefix {
+				out[filePath] = append(out[filePath], exact)
 			}
 		}
 	}
@@ -8966,7 +9216,7 @@ func (r *Resolver) filterByReachability(callerFileID string, candidates []*graph
 	}
 	out := candidates[:0:0]
 	for _, c := range candidates {
-		if _, ok := reachable[r.dirFor(c.FilePath)]; ok {
+		if _, ok := reachable[r.dirFor(c.FilePath)]; ok || exactFileReachable(reachable, c.FilePath) {
 			out = append(out, c)
 		}
 	}
@@ -9194,12 +9444,15 @@ func memberMethodInfosByType(g graph.Store) map[string][]graph.MemberMethodInfo 
 		if method == nil || method.Kind != graph.KindMethod {
 			continue
 		}
+		isStatic, _ := method.Meta["is_static"].(bool)
 		out[e.To] = append(out[e.To], graph.MemberMethodInfo{
 			MethodID:   method.ID,
 			Name:       method.Name,
 			FilePath:   method.FilePath,
 			StartLine:  method.StartLine,
 			RepoPrefix: method.RepoPrefix,
+			Language:   method.Language,
+			IsStatic:   isStatic,
 		})
 	}
 	return out

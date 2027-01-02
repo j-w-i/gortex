@@ -437,18 +437,32 @@ func (s *Server) lowerRangeSource(ctx context.Context, req mcp.CallToolRequest) 
 		changed = append(changed, changedSymbolRef{ID: h.ID, Name: h.Name, Kind: h.Kind, File: h.File})
 		files = append(files, h.File)
 	}
+	// Retain every requested range path independently of the initial hits:
+	// a range in a file whose declaration is not published yet resolves to
+	// no hit, and dropping that file would drop it from the wait/label
+	// scope, letting a positive proof be taken over a stale read. The
+	// wait then re-reads (handleChangeContract) once the file publishes;
+	// paths outside the request are never added.
+	for _, sp := range specs {
+		if absPath, relPath, err := s.resolveFilePath(ctx, sp.File); err == nil {
+			files = append(files, s.resolveOverlayGraphPath(relPath, absPath))
+		} else {
+			files = append(files, sp.File)
+		}
+	}
 	ids = dedupeStrings(ids)
 	nodes := s.nodesForIDs(ctx, ids)
-	return &prediction{
+	p := &prediction{
 		source:            "ranges",
 		changed:           changed,
 		changedIDs:        ids,
 		impactIDs:         ids,
 		nodes:             nodes,
-		impact:            s.analyzeImpactLazy(ctx, ids),
 		touchedFiles:      dedupeStrings(files),
 		verificationFiles: verificationFilesForNodes(nodes),
-	}, nil
+	}
+	s.predictImpact(ctx, p)
+	return p, nil
 }
 
 func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest) (*prediction, error) {
@@ -483,20 +497,19 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 			impactIDs = append(impactIDs, id)
 		}
 	}
-	var impact *analysis.ImpactResult
-	if len(impactIDs) > 0 {
-		impact = s.analyzeImpactLazy(ctx, impactIDs)
-	}
-	return &prediction{
+	p := &prediction{
 		source:            "symbols",
 		changed:           changed,
 		changedIDs:        ids,
 		impactIDs:         impactIDs,
 		nodes:             seedNodes,
-		impact:            impact,
 		touchedFiles:      dedupeStrings(files),
 		verificationFiles: verificationFilesForNodes(seedNodes),
-	}, nil
+	}
+	if len(impactIDs) > 0 {
+		s.predictImpact(ctx, p)
+	}
+	return p, nil
 }
 
 func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (*prediction, error) {
@@ -962,6 +975,31 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		verdict = escalate(verdict, verdictWarn)
 	}
 
+	// A partial simulation already explains its own cuts, including any
+	// other step limits folded into the impact result.
+	if p.impact != nil && (p.step == nil || p.step.issues == 0) {
+		if p.impact.Truncated {
+			message := "Impact is a lower bound: the graph lookup was incomplete. Retry after indexing or narrow the request."
+			switch {
+			case p.impact.SaveRunning:
+				message = "Impact is a lower bound: a save was running during the lookup. Retry when it finishes."
+			case p.impact.ResultLimitOnly:
+				message = fmt.Sprintf("Impact is a lower bound: results are capped at %d per depth. Narrow the request to see more callers.", reach.MaxImpactEntriesPerTier)
+			}
+			reasons = append(reasons, changeReason{
+				Family: "impact_incomplete", Severity: "warn", Confidence: 1,
+				Message: message,
+			})
+			verdict = escalate(verdict, verdictWarn)
+		}
+		if p.impact.Pending {
+			reasons = append(reasons, changeReason{
+				Family: "impact_pending", Severity: "info", Confidence: 1,
+				Message: "Relations of recent edits are still being resolved; check impact again shortly.",
+			})
+		}
+	}
+
 	if p.impact != nil && p.impact.UnverifiedParameterType {
 		reasons = append(reasons, changeReason{
 			Family:     "unverified_parameter_type",
@@ -1119,9 +1157,14 @@ func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolReque
 	}
 	violations := s.evaluateChange(ctx, p)
 	env := s.assembleEnvelope(ctx, p, violations)
-	label := s.labelRelations(ctx, gaps, p.changedIDs, nil)
+	// Label the files actually touched (including requested ranges with
+	// no hit yet), not the changed symbols alone.
+	label := s.labelRelations(ctx, gaps, p.changedIDs, p.touchedFiles)
 	res, err := s.respondJSONOrTOON(ctx, req, label.labelled(env))
 	res = label.decorate(res)
+	if err == nil && freshness.requireFresh && label.state != "" {
+		res = s.labelConsumerFreshness(label, waited, res)
+	}
 	if err == nil && freshness.requireFresh && label.state == "" && p.whole() {
 		res = s.proveConsumerFreshness(ctx, req, freshness, p.changedIDs, p.touchedFiles, waited, res)
 	}

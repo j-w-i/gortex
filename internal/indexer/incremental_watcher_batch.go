@@ -48,6 +48,11 @@ func (idx *Indexer) incrementalReindexPathsWithReceiptMode(
 	mode incrementalPathMode,
 ) (result *IndexResult, receipt *graph.MutationReceipt, batch *reparsePendingEnrichmentBatch, err error) {
 	batch = &reparsePendingEnrichmentBatch{pointPublicationTarget: mode.pointPublicationTarget, deferResolverCatchup: true, publication: mode.publication, readRepair: mode.readRepair, sourceEditReads: mode.sourceEditReads, pointPreparation: mode.pointPreparation, relationsRead: mode.relationsRead, overtaken: mode.overtaken}
+	batch.bodyPath = mode.bodyPath
+	if p := mode.reconcilePublication; p != nil {
+		p.idx = idx
+		batch.reconcilePublication = p
+	}
 	batch.takeCarriedEvidence(mode.carried)
 	receiptStore, _ := idx.graph.(graph.MutationReceiptStore)
 	if receiptStore == nil {
@@ -427,7 +432,11 @@ func (idx *Indexer) persistRefFactsAndCertify(factFiles []string, batch *reparse
 
 func (idx *Indexer) runIncrementalWatcherSemantic(graphPaths []string) []string {
 	if idx == nil || idx.semanticMgr == nil || !idx.semanticMgr.Enabled() ||
-		!idx.semanticMgr.HasProviders() || !idx.semanticMgr.EnrichesOnWatch() {
+		!idx.semanticMgr.HasProviders() {
+		return nil
+	}
+	if !idx.semanticMgr.EnrichesOnWatch() {
+		idx.semanticMgr.ConfirmJavaOverrideCalls(idx.graph, idx.rootPath, graphPaths)
 		return nil
 	}
 	pendingFiles, _, _ := idx.deferredEnrichScope()
@@ -455,7 +464,11 @@ func (idx *Indexer) runIncrementalWatcherSemantic(graphPaths []string) []string 
 // in-process type providers can confirm the new edges before IndexFile returns.
 func (idx *Indexer) runIncrementalPointSemantic(graphPaths []string) []string {
 	if idx == nil || idx.semanticMgr == nil || !idx.semanticMgr.Enabled() ||
-		!idx.semanticMgr.HasProviders() || !idx.semanticMgr.EnrichesOnWatch() {
+		!idx.semanticMgr.HasProviders() {
+		return nil
+	}
+	if !idx.semanticMgr.EnrichesOnWatch() {
+		idx.semanticMgr.ConfirmJavaOverrideCalls(idx.graph, idx.rootPath, graphPaths)
 		return nil
 	}
 	paths := appendUniqueSorted(nil, graphPaths...)
@@ -1623,11 +1636,14 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 	if needed && !fallbackWholeRepo && receipt != nil && receipt.Complete && len(receipt.EvictedNames) > 0 {
 		vanished = vanishedReceiptNames(mi.graph, receipt)
 	}
+	// Evicting an existing file can already require resolution. Restoring
+	// go.mod can add just a file node with no master work, yet rebind
+	// unchanged callers. Module paths and replacements advance the snapshot
+	// generation, but comments and require versions do not.
+	crossRuns := needed || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0)) ||
+		(touchesGoModule(ownCrossRepoFiles) && mi.goModuleRetry.NeedsPass(mi.goModuleSnapshotView().generation))
 	fenceFailed := false
 	if idx != nil {
-		// The cross-repo pass below runs on ownCrossRepoFiles whenever the
-		// master resolve does or the reparse parked npm/require callers.
-		crossRuns := needed || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0))
 		frontier := files
 		if crossRuns {
 			frontier = appendUniqueSorted(appendUniqueSorted(nil, files...), ownCrossRepoFiles...)
@@ -1775,7 +1791,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				ownCrossRepoFiles = appendUniqueSorted(ownCrossRepoFiles, semanticFiles...)
 			}
 		}
-		if !masterFailed && (needed || len(semanticFiles) > 0 || (batch != nil && (len(batch.npmConsumerFiles) > 0 || len(batch.renamedRequireCallers) > 0))) {
+		if !masterFailed && (crossRuns || len(semanticFiles) > 0) {
 			if idx != nil {
 				idx.observeIncrementalCatchup("cross_repo", ownCrossRepoFiles)
 			}

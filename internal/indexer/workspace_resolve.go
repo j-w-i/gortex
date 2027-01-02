@@ -753,10 +753,10 @@ func (mi *MultiIndexer) newCrossRepoResolver() *resolver.CrossRepoResolver {
 	cr.SetIncomingBacklog(&mi.incomingBacklog)
 	cr.SetLogger(mi.logger)
 	cr.SetCrossWorkspaceDepLookup(mi.crossWorkspacePassLookup())
-	modules, revision := mi.goModuleSnapshot()
-	cr.SetGoModules(modules)
-	cr.SetGoModuleReplacements(mi.trackedGoModuleReplacements())
-	cr.SetGoModuleDepRetry(&mi.goModuleRetry, revision)
+	view := mi.goModuleSnapshotView()
+	cr.SetGoModules(view.modules)
+	cr.SetGoModuleReplacements(view.replacements)
+	cr.SetGoModuleDepRetry(&mi.goModuleRetry, view.generation)
 	cr.SetNpmAliasResolver(mi.npmAliasResolver())
 	cr.SetNpmDependencyLookup(mi.npmDependencyLookup())
 	lookup, recheck := mi.npmPackageLookups()
@@ -886,17 +886,9 @@ func (mi *MultiIndexer) runCrossRepoResolveMutation(repoPrefix string, evidence 
 	return stats
 }
 
-// crossWorkspaceLookup builds a resolver.CrossWorkspaceDepLookup from
-// the MultiIndexer's per-repo configs. The closure captures `mi` so a
-// post-construction config reload (`Reload` on the ConfigManager) is
-// picked up automatically — each call walks the current per-repo
-// configs and aggregates declarations whose source workspace matches.
-//
-// Why iterate per-repo: the schema places `cross_workspace_deps`
-// inside a repo's `.gortex.yaml`, keyed implicitly to that repo's
-// `workspace`. Two repos can both declare workspace = "tuck" with
-// overlapping but possibly extended dep lists; the union forms the
-// effective rule set for source workspace "tuck".
+// crossWorkspaceRuleSnapshot groups operator declarations by the source
+// workspace granted to each live repository. Repositories sharing a workspace
+// contribute the union of their rules in prefix order.
 type crossWorkspaceRuleSnapshot struct {
 	revision         uint64
 	repoCount        int
@@ -932,39 +924,31 @@ func (mi *MultiIndexer) crossWorkspaceRepoCount() int {
 }
 
 func (mi *MultiIndexer) collectCrossWorkspaceRules() (map[string][]resolver.CrossWorkspaceDepRule, int) {
-	rulesByWorkspace := make(map[string][]resolver.CrossWorkspaceDepRule)
-	mi.mu.RLock()
-	repoPrefixes := make([]string, 0, len(mi.repos))
-	roots := make(map[string]string, len(mi.repos))
-	for prefix, meta := range mi.repos {
-		repoPrefixes = append(repoPrefixes, prefix)
-		if meta != nil {
-			roots[prefix] = meta.RootPath
-		}
-	}
-	repoCount := len(mi.repos)
-	mi.mu.RUnlock()
+	repoPrefixes := mi.RepoPrefixes()
 	sort.Strings(repoPrefixes)
-	// Live prefixes already have an owner. Read overrides by that owner's
-	// root without resolving configured collisions or reading other workspaces.
-	liveSlugs := mi.liveRepoSlugs()
+
+	var liveSlugs map[string]slugPair
+	var rulesByWorkspace map[string][]resolver.CrossWorkspaceDepRule
 	for _, prefix := range repoPrefixes {
 		cfg := mi.configMgr.GetRepoConfig(prefix)
-		if cfg == nil {
-			continue
-		}
-		repoWS := liveSlugs[prefix].ws
 		for _, dep := range cfg.CrossWorkspaceDeps {
 			if dep.Workspace == "" {
 				continue
 			}
+			// Only a usable operator rule needs a source workspace. Resolve
+			// all owners together: a repo without rules can still win a claim.
+			if liveSlugs == nil {
+				liveSlugs = mi.liveRepoSlugs()
+				rulesByWorkspace = make(map[string][]resolver.CrossWorkspaceDepRule)
+			}
+			repoWS := liveSlugs[prefix].ws
 			rulesByWorkspace[repoWS] = append(rulesByWorkspace[repoWS], resolver.CrossWorkspaceDepRule{
 				Workspace: dep.Workspace,
 				Modules:   append([]string(nil), dep.Modules...),
 			})
 		}
 	}
-	return rulesByWorkspace, repoCount
+	return rulesByWorkspace, len(repoPrefixes)
 }
 
 // crossWorkspacePassLookup freezes one immutable config snapshot for an
@@ -1083,14 +1067,18 @@ func (mi *MultiIndexer) resolveReplacedReferences(ctx context.Context, repo stri
 		}
 		return nil
 	}
-	for edge, err := range unresolvedEdgesWithMeta(ctx, mi.graph, graph.ReplacedTargetMeta) {
+	for edges, err := range unresolvedEdgesWithMeta(ctx, mi.graph, graph.ReplacedTargetMeta) {
 		if err != nil {
 			return changed, err
 		}
-		if target, _ := graph.ReplacedTarget(edge); graph.RepoPrefixOfID(target) != repo {
-			continue
+		for _, edge := range edges {
+			if target, _ := graph.ReplacedTarget(edge); graph.RepoPrefixOfID(target) == repo {
+				page = append(page, edge)
+			}
 		}
-		if page = append(page, edge); len(page) == 2048 {
+		// Only between the reads: a flush can move the source of an edge that was
+		// read with this page.
+		if len(page) >= 2048 {
 			if err := flush(); err != nil {
 				return changed, err
 			}
@@ -1113,21 +1101,23 @@ func (idx *Indexer) rebindAfterFailedReplacement(cause error) error {
 }
 
 // unresolvedEdgesWithMeta streams the unresolved edges whose metadata holds
-// key. An error ends the stream.
-func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string) iter.Seq2[*graph.Edge, error] {
-	return func(yield func(*graph.Edge, error) bool) {
+// key, those of one read together. An error ends the stream.
+func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string) iter.Seq2[[]*graph.Edge, error] {
+	return func(yield func([]*graph.Edge, error) bool) {
 		has := func(e *graph.Edge) bool { return e != nil && e.Meta != nil && e.Meta[key] != nil }
 		pager, ok := store.(graph.UnresolvedEdgePager)
 		if !ok {
+			var edges []*graph.Edge
 			for e := range store.EdgesWithUnresolvedTarget() {
 				if err := ctx.Err(); err != nil {
 					yield(nil, err)
 					return
 				}
-				if has(e) && !yield(e, nil) {
-					return
+				if has(e) {
+					edges = append(edges, e)
 				}
 			}
+			yield(edges, nil)
 			return
 		}
 		scan, err := pager.BeginUnresolvedEdgeScan(ctx)
@@ -1143,10 +1133,9 @@ func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string)
 				yield(nil, err)
 				return
 			}
-			for _, e := range page.Edges {
-				if has(e) && !yield(e, nil) {
-					return
-				}
+			edges := slices.DeleteFunc(page.Edges, func(e *graph.Edge) bool { return !has(e) })
+			if !yield(edges, nil) {
+				return
 			}
 			if page.Exhausted || page.NextID <= afterID {
 				return
