@@ -263,3 +263,61 @@ func TestSolidityCallWithEquallyNearImports(t *testing.T) {
 	NewCrossRepo(g).ResolveAll()
 	require.Equal(t, "unresolved::slice", storedOutEdge(t, g, caller+"::open", graph.EdgeCalls).To)
 }
+
+type countingSolidityAdjacencyStore struct {
+	graph.Store
+	projected [][]string
+}
+
+func (s *countingSolidityAdjacencyStore) ProjectImportAdjacency(filePaths []string) (map[string][]string, bool) {
+	s.projected = append(s.projected, append([]string(nil), filePaths...))
+	out := make(map[string][]string, len(filePaths))
+	for _, f := range filePaths {
+		for _, e := range s.Store.GetOutEdges(f) {
+			if e != nil && e.Kind == graph.EdgeImports {
+				out[f] = append(out[f], e.To)
+			}
+		}
+	}
+	return out, true
+}
+
+// TestSolidityDirectImportStopsAtDepthOne verifies that resolving a call to a
+// directly imported library (`Math.max`) uses a single batched depth-1 import
+// adjacency lookup and never walks deeper transitive import chains.
+func TestSolidityDirectImportStopsAtDepthOne(t *testing.T) {
+	g := graph.New()
+	addFile := func(path string) string {
+		id := "repo/" + path
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindFile, Name: path, FilePath: id, RepoPrefix: "repo", Language: "solidity"})
+		return id
+	}
+	mathFile := addFile("contracts/utils/math/Math.sol")
+	signedMathFile := addFile("contracts/utils/math/SignedMath.sol")
+	govFile := addFile("contracts/governance/Governor.sol")
+	deep1 := addFile("contracts/governance/Deep1.sol")
+	deep2 := addFile("contracts/governance/Deep2.sol")
+	caller := addFile("contracts/governance/extensions/GovernorPreventLateQuorum.sol")
+
+	g.AddBatch([]*graph.Node{
+		{ID: mathFile + "::Math", Kind: graph.KindType, Name: "Math", FilePath: mathFile, RepoPrefix: "repo", Language: "solidity"},
+		{ID: mathFile + "::max", Kind: graph.KindFunction, Name: "max", FilePath: mathFile, RepoPrefix: "repo", Language: "solidity"},
+		{ID: signedMathFile + "::SignedMath", Kind: graph.KindType, Name: "SignedMath", FilePath: signedMathFile, RepoPrefix: "repo", Language: "solidity"},
+		{ID: signedMathFile + "::max", Kind: graph.KindFunction, Name: "max", FilePath: signedMathFile, RepoPrefix: "repo", Language: "solidity"},
+		{ID: caller + "::proposalDeadline", Kind: graph.KindFunction, Name: "proposalDeadline", FilePath: caller, RepoPrefix: "repo", Language: "solidity"},
+	}, []*graph.Edge{
+		{From: caller, To: mathFile, Kind: graph.EdgeImports, FilePath: caller, Line: 1},
+		{From: caller, To: govFile, Kind: graph.EdgeImports, FilePath: caller, Line: 2},
+		{From: govFile, To: deep1, Kind: graph.EdgeImports, FilePath: govFile, Line: 1},
+		{From: deep1, To: deep2, Kind: graph.EdgeImports, FilePath: deep1, Line: 1},
+		{From: caller + "::proposalDeadline", To: "unresolved::max", Kind: graph.EdgeCalls, FilePath: caller, Line: 10, Meta: map[string]any{"receiver_name": "Math"}},
+	})
+
+	counted := &countingSolidityAdjacencyStore{Store: g}
+	New(counted).ResolveFilesAndIncoming([]string{caller})
+
+	call := storedOutEdge(t, g, caller+"::proposalDeadline", graph.EdgeCalls)
+	require.Equal(t, mathFile+"::max", call.To)
+	require.Equal(t, graph.OriginASTInferred, call.Origin)
+	require.Equal(t, [][]string{{caller}}, counted.projected, "direct import should resolve at depth 1 without walking Governor -> Deep1 -> Deep2")
+}

@@ -8830,7 +8830,7 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 		if callerPath == "" {
 			callerPath = missingCallerPaths[edge.From]
 		}
-		if callerPath != "" {
+		if callerPath != "" && (!strings.HasSuffix(callerPath, ".sol") || strings.HasPrefix(graph.UnresolvedName(edge.To), "*.")) {
 			callerPaths[callerPath] = struct{}{}
 		}
 	}

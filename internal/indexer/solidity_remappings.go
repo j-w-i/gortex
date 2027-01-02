@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"bytes"
 	"maps"
 	"os"
 	"path"
@@ -17,6 +18,14 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
+type solidityDirCacheEntry struct {
+	rules            []resolver.SolidityRemapping
+	remappingsExists bool
+	remappingsRaw    []byte
+	foundryExists    bool
+	foundryRaw       []byte
+}
+
 // solidityRemapIndex resolves non-relative Solidity import specifiers using
 // remappings declared in `remappings.txt` and `foundry.toml`. It reads files
 // through a manifestTree so committed-tree builds see the snapshot's config
@@ -26,7 +35,7 @@ type solidityRemapIndex struct {
 	trees func(root string) manifestTree
 
 	mu    sync.Mutex
-	cache map[string][]resolver.SolidityRemapping
+	cache map[string]solidityDirCacheEntry
 }
 
 func newSolidityRemapIndexWithTrees(roots map[string]string, trees func(root string) manifestTree) *solidityRemapIndex {
@@ -42,7 +51,7 @@ func newSolidityRemapIndexWithTrees(roots map[string]string, trees func(root str
 	return &solidityRemapIndex{
 		roots: usable,
 		trees: trees,
-		cache: make(map[string][]resolver.SolidityRemapping),
+		cache: make(map[string]solidityDirCacheEntry),
 	}
 }
 
@@ -131,25 +140,101 @@ func parseFoundryTomlRemappings(data []byte) []resolver.SolidityRemapping {
 func (x *solidityRemapIndex) rulesForDir(root, dir string) []resolver.SolidityRemapping {
 	key := root + "\x00" + dir
 	x.mu.Lock()
-	if rules, cached := x.cache[key]; cached {
+	if entry, cached := x.cache[key]; cached {
 		x.mu.Unlock()
-		return rules
+		return entry.rules
 	}
 	x.mu.Unlock()
 
 	tree := x.tree(root)
-	var rules []resolver.SolidityRemapping
+	var entry solidityDirCacheEntry
 	if data, ok := tree.readFile(joinSolidityConfigRel(dir, "remappings.txt")); ok {
-		rules = append(rules, resolver.ParseSolidityRemappingsTxt(data)...)
+		entry.remappingsExists = true
+		entry.remappingsRaw = bytes.Clone(data)
+		entry.rules = append(entry.rules, resolver.ParseSolidityRemappingsTxt(data)...)
 	}
 	if data, ok := tree.readFile(joinSolidityConfigRel(dir, "foundry.toml")); ok {
-		rules = append(rules, parseFoundryTomlRemappings(data)...)
+		entry.foundryExists = true
+		entry.foundryRaw = bytes.Clone(data)
+		entry.rules = append(entry.rules, parseFoundryTomlRemappings(data)...)
 	}
 
 	x.mu.Lock()
-	x.cache[key] = rules
+	x.cache[key] = entry
 	x.mu.Unlock()
-	return rules
+	return entry.rules
+}
+
+func solidityConfigMatchesDisk(root, dir, name string, existed bool, raw []byte) bool {
+	abs := filepath.Join(root, filepath.FromSlash(joinSolidityConfigRel(dir, name)))
+	if !existed {
+		_, err := os.Stat(abs)
+		return os.IsNotExist(err)
+	}
+	data, err := os.ReadFile(abs)
+	return err == nil && bytes.Equal(data, raw)
+}
+
+// configsUnchangedFor reports whether every ancestor directory of callerFile up
+// to its repository root is already cached and its on-disk remappings.txt and
+// foundry.toml contents still match the cached snapshot.
+func (x *solidityRemapIndex) configsUnchangedFor(callerFile string) bool {
+	if x == nil || callerFile == "" {
+		return false
+	}
+	root, relPath, ok := x.locate(callerFile)
+	if !ok {
+		return false
+	}
+	relPath = strings.ReplaceAll(relPath, "\\", "/")
+	dir := path.Dir(relPath)
+	for {
+		key := root + "\x00" + dir
+		x.mu.Lock()
+		entry, cached := x.cache[key]
+		x.mu.Unlock()
+		if !cached {
+			return false
+		}
+		if !solidityConfigMatchesDisk(root, dir, "remappings.txt", entry.remappingsExists, entry.remappingsRaw) ||
+			!solidityConfigMatchesDisk(root, dir, "foundry.toml", entry.foundryExists, entry.foundryRaw) {
+			return false
+		}
+		if dir == "" || dir == "." || dir == "/" {
+			break
+		}
+		parent := path.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return true
+}
+
+// warmDirsFor ensures every ancestor directory of callerFile up to its
+// repository root has its remappings.txt / foundry.toml snapshot cached.
+func (x *solidityRemapIndex) warmDirsFor(callerFile string) {
+	if x == nil || callerFile == "" {
+		return
+	}
+	root, relPath, ok := x.locate(callerFile)
+	if !ok {
+		return
+	}
+	relPath = strings.ReplaceAll(relPath, "\\", "/")
+	dir := path.Dir(relPath)
+	for {
+		x.rulesForDir(root, dir)
+		if dir == "" || dir == "." || dir == "/" {
+			break
+		}
+		parent := path.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
 }
 
 // Resolve applies Solidity remappings from the nearest ancestor directory
@@ -235,7 +320,20 @@ func (idx *Indexer) retargetedSolidityFiles(changed []string) (retargeted, impor
 	if len(check) == 0 {
 		return nil, nil
 	}
+	// When no remapping config or directory is in scope and every ancestor
+	// remappings.txt / foundry.toml on disk still matches the cached snapshot,
+	// skip the eager pre-parse disk read + regex + SQLite queries: ordinary
+	// function-body edits leave import targets untouched, and any edited
+	// import line is detected from the parsed file's derived import fingerprint
+	// in reindexIncrementalStalePass.
+	if len(idx.solidityDirs) == 0 && idx.solidityRemapConfigsUnchangedFor(check) {
+		return nil, nil
+	}
 	idx.resetSolidityRemapCache()
+	remaps := idx.ensureSolidityRemapIndex()
+	for _, file := range check {
+		remaps.warmDirsFor(file)
+	}
 	moved := idx.movedSolidityImports(appendUniqueSorted(nil, check...))
 	for _, file := range moved {
 		abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(strings.TrimPrefix(file, idx.prefixPath("")))))
@@ -249,6 +347,25 @@ func (idx *Indexer) retargetedSolidityFiles(changed []string) (retargeted, impor
 		}
 	}
 	return retargeted, importers
+}
+
+// noteSolidityImportChanged marks the transitive Solidity importers of
+// graphPath to be re-read after the current pass commits, matching the
+// follower fan-out of retargetedSolidityFiles when a saved `.sol` file changes
+// its own import directives without a remappings config change.
+func (idx *Indexer) noteSolidityImportChanged(graphPath string) {
+	importers := idx.solidityImporters([]string{graphPath})
+	if len(importers) == 0 {
+		return
+	}
+	if idx.solidityFollowers == nil {
+		idx.solidityFollowers = make(map[string]struct{}, len(importers))
+	}
+	for abs := range importers {
+		if idx.importerOnDisk(abs) {
+			idx.solidityFollowers[abs] = struct{}{}
+		}
+	}
 }
 
 // movedSolidityImports returns those of the Solidity files (graph paths) with an import that leads

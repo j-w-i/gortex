@@ -698,7 +698,11 @@ func (idx *Indexer) reindexIncrementalChunk(
 		// Parser fingerprints can omit dependency versions. Retain the inert path
 		// when the stored content hash proves the manifest bytes are identical.
 		rootManifest := idx.config.Coverage.IsEnabled("modules") && (idx.isRootModuleManifest(filePath) || idx.isRootWorkspaceManifest(filePath))
-		resolutionStale := idx.inputsStaleForFile(idx.relKey(filePath)) || importsAffectBinding(graphPath) && probeOK && importSurfaceChanged(storedDerived, probe.derived)
+		solidityImportsChanged := strings.HasSuffix(graphPath, ".sol") && probeOK && importSurfaceChanged(storedDerived, probe.derived)
+		if solidityImportsChanged {
+			idx.noteSolidityImportChanged(graphPath)
+		}
+		resolutionStale := idx.inputsStaleForFile(idx.relKey(filePath)) || (importsAffectBinding(graphPath) && probeOK && importSurfaceChanged(storedDerived, probe.derived)) || solidityImportsChanged
 		inert := !resolutionStale && probeOK && storedGraph.semantic != "" &&
 			probe.fingerprints.semantic == storedGraph.semantic &&
 			probe.fingerprints.metadata == storedGraph.metadata &&

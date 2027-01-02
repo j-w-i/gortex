@@ -1089,12 +1089,12 @@ func (idx *Indexer) declaresExternalNpmDep(callerFile, specifier string) bool {
 	return idx.npmAlias.DeclaresExternalDependency(callerFile, specifier)
 }
 
-func (idx *Indexer) resolveSolidityRemapping(callerFile, specifier string) string {
+func (idx *Indexer) ensureSolidityRemapIndex() *solidityRemapIndex {
 	tree, ref := idx.manifestTreeWithRef()
 	root := idx.rootPath
 	prefix := idx.repoPrefix
 	if root == "" {
-		return ""
+		return nil
 	}
 	idx.solidityRemapMu.Lock()
 	remaps := idx.solidityRemap
@@ -1109,7 +1109,35 @@ func (idx *Indexer) resolveSolidityRemapping(callerFile, specifier string) strin
 		idx.solidityRemapPrefix = prefix
 	}
 	idx.solidityRemapMu.Unlock()
+	return remaps
+}
+
+func (idx *Indexer) resolveSolidityRemapping(callerFile, specifier string) string {
+	remaps := idx.ensureSolidityRemapIndex()
+	if remaps == nil {
+		return ""
+	}
 	return remaps.Resolve(callerFile, specifier)
+}
+
+func (idx *Indexer) solidityRemapConfigsUnchangedFor(files []string) bool {
+	_, ref := idx.manifestTreeWithRef()
+	if ref != nil || idx.rootPath == "" {
+		return false
+	}
+	idx.solidityRemapMu.Lock()
+	remaps := idx.solidityRemap
+	ok := remaps != nil && idx.solidityRemapRef == nil && idx.solidityRemapRoot == idx.rootPath && idx.solidityRemapPrefix == idx.repoPrefix
+	idx.solidityRemapMu.Unlock()
+	if !ok {
+		return false
+	}
+	for _, file := range files {
+		if !remaps.configsUnchangedFor(file) {
+			return false
+		}
+	}
+	return true
 }
 
 func (idx *Indexer) resetSolidityRemapCache() {
@@ -8987,6 +9015,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		}
 	}
 	idx.solidityDirs = idx.solidityConfigDirs(paths)
+	if len(paths) == 0 || len(idx.solidityDirs) > 0 {
+		idx.resetSolidityRemapCache()
+	}
 	defer func() { idx.solidityDirs = nil }()
 	// A startup resolves these files only after every repository is loaded.
 	// Record that before the first one is replaced, for the same reason.

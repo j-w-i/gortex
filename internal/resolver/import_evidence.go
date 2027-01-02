@@ -1884,8 +1884,11 @@ type callerImportEvidence struct {
 	files        map[string]struct{}
 	bindingsOnce sync.Once
 	bindings     map[string]*jsImportBinding // first import statement wins
-	solHopsOnce  sync.Once
+	solMu        sync.Mutex
 	solHops      map[string]int // imported .sol file -> shortest hop distance
+	solFrontier  []string       // next BFS frontier to expand
+	solDepth     int            // deepest BFS hop already expanded
+	solInited    bool
 }
 
 type jsImportSource struct {

@@ -259,44 +259,110 @@ func (r *Resolver) resolveSolidityImportTarget(fromFile, repo, target string) st
 	return target
 }
 
-// solidityImportHops computes and caches the shortest import hop distance from
-// callerFile to every transitively imported file once per caller `.sol` file
-// per resolver pass.
-func (r *Resolver) solidityImportHops(callerFile, repo string) map[string]int {
-	imports := r.callerEvidence(callerFile)
-	imports.solHopsOnce.Do(func() {
-		visited := map[string]struct{}{callerFile: {}}
-		frontier := []string{callerFile}
-		var hops map[string]int
-		for depth := 1; len(frontier) > 0; depth++ {
-			var next []string
-			for _, cur := range frontier {
-				for _, imp := range r.callerOutEdges(cur) {
-					if imp == nil || imp.Kind != graph.EdgeImports {
-						continue
-					}
-					target := r.resolveSolidityImportTarget(cur, repo, imp.To)
-					if target == "" {
-						continue
-					}
-					if _, seen := visited[target]; seen {
-						continue
-					}
-					visited[target] = struct{}{}
-					if hops == nil {
-						hops = make(map[string]int)
-					}
-					hops[target] = depth
-					if strings.HasSuffix(target, ".sol") {
-						next = append(next, target)
-					}
+// expandSolidityHopLocked expands one BFS depth level of Solidity imports for
+// callerFile using a single batched import-adjacency read per level.
+// Callers must hold imports.solMu.
+func (r *Resolver) expandSolidityHopLocked(imports *callerImportEvidence, callerFile, repo string) bool {
+	if !imports.solInited {
+		imports.solInited = true
+		imports.solHops = make(map[string]int)
+		imports.solFrontier = []string{callerFile}
+	}
+	if len(imports.solFrontier) == 0 {
+		return false
+	}
+	imports.solDepth++
+	depth := imports.solDepth
+	frontier := imports.solFrontier
+	imports.solFrontier = nil
+
+	var targetsByFile map[string][]string
+	if projector, ok := r.graph.(graph.ImportAdjacencyProjector); ok {
+		if projected, complete := projector.ProjectImportAdjacency(frontier); complete {
+			targetsByFile = projected
+		}
+	}
+	if targetsByFile == nil {
+		byNode := graph.OutEdgesByNodeIDsOfKinds(r.graph, frontier, []graph.EdgeKind{graph.EdgeImports})
+		targetsByFile = make(map[string][]string, len(frontier))
+		for _, cur := range frontier {
+			for _, imp := range byNode[cur] {
+				if imp != nil && imp.Kind == graph.EdgeImports {
+					targetsByFile[cur] = append(targetsByFile[cur], imp.To)
 				}
 			}
-			frontier = next
 		}
-		imports.solHops = hops
-	})
-	return imports.solHops
+	}
+
+	for _, cur := range frontier {
+		for _, rawTarget := range targetsByFile[cur] {
+			target := r.resolveSolidityImportTarget(cur, repo, rawTarget)
+			if target == "" || target == callerFile {
+				continue
+			}
+			if _, seen := imports.solHops[target]; seen {
+				continue
+			}
+			imports.solHops[target] = depth
+			if strings.HasSuffix(target, ".sol") {
+				imports.solFrontier = append(imports.solFrontier, target)
+			}
+		}
+	}
+	return true
+}
+
+// nearestSolidityImported finds the unique candidate in a file imported
+// directly or transitively by callerFile with the smallest hop distance,
+// expanding one BFS depth level at a time so direct imports (depth 1) never
+// walk deeper transitive import trees.
+func (r *Resolver) nearestSolidityImported(
+	callerFile, repo string,
+	candidates []*graph.Node,
+	accept func(*graph.Node) bool,
+) *graph.Node {
+	if len(candidates) == 0 {
+		return nil
+	}
+	imports := r.callerEvidence(callerFile)
+	imports.solMu.Lock()
+	defer imports.solMu.Unlock()
+	for {
+		var pick *graph.Node
+		bestHop, tied := 0, false
+		for _, c := range candidates {
+			if (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) || c.FilePath == "" || c.FilePath == callerFile {
+				continue
+			}
+			hop, imported := imports.solHops[c.FilePath]
+			if !imported {
+				continue
+			}
+			if pick != nil && hop > bestHop {
+				continue
+			}
+			if accept != nil && !accept(c) {
+				continue
+			}
+			switch {
+			case pick == nil || hop < bestHop:
+				pick, bestHop, tied = c, hop, false
+			case hop == bestHop && c.ID != pick.ID:
+				tied = true
+			}
+		}
+		// Any match found at bestHop <= imports.solDepth cannot be beaten or
+		// tied by deeper levels (depth > imports.solDepth >= bestHop).
+		if pick != nil {
+			if tied {
+				return nil
+			}
+			return pick
+		}
+		if !r.expandSolidityHopLocked(imports, callerFile, repo) {
+			return nil
+		}
+	}
 }
 
 // solidityImportedCallee resolves a bare Solidity call or modifier use to a
@@ -304,26 +370,7 @@ func (r *Resolver) solidityImportHops(callerFile, repo string) map[string]int {
 // The nearest import hop wins. If several declarations are equally near, it
 // returns none of them.
 func (r *Resolver) solidityImportedCallee(e *graph.Edge, candidates []*graph.Node) *graph.Node {
-	hops := r.solidityImportHops(e.FilePath, r.callerRepoPrefix(e))
-	var pick *graph.Node
-	bestHop, tied := 0, false
-	for _, c := range candidates {
-		if (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) || c.FilePath == "" {
-			continue
-		}
-		hop, imported := hops[c.FilePath]
-		switch {
-		case !imported:
-		case pick == nil || hop < bestHop:
-			pick, bestHop, tied = c, hop, false
-		case hop == bestHop && c.ID != pick.ID:
-			tied = true
-		}
-	}
-	if tied {
-		return nil
-	}
-	return pick
+	return r.nearestSolidityImported(e.FilePath, r.callerRepoPrefix(e), candidates, nil)
 }
 
 // solidityNamedCallee resolves `Owner.method(...)`, where the call names the
@@ -338,34 +385,33 @@ func (r *Resolver) solidityNamedCallee(e *graph.Edge, candidates []*graph.Node) 
 	if owner == "" {
 		return nil
 	}
-	var pick *graph.Node
-	bestHop, tied := 0, false
-	for _, c := range candidates {
-		if (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) || c.FilePath == "" {
-			continue
-		}
-		hop := 0
-		if c.FilePath != e.FilePath {
-			imported := false
-			if hop, imported = r.solidityImportHops(e.FilePath, r.callerRepoPrefix(e))[c.FilePath]; !imported {
-				continue
-			}
-		}
+	declaresOwner := func(c *graph.Node) bool {
 		declared := r.cachedGetNode(c.FilePath + "::" + owner)
-		if declared == nil || declared.Kind != graph.KindType && declared.Kind != graph.KindInterface {
+		return declared != nil && (declared.Kind == graph.KindType || declared.Kind == graph.KindInterface)
+	}
+	// Check same-file declarations (hop 0) before touching any import edges.
+	var localPick *graph.Node
+	localTied := false
+	for _, c := range candidates {
+		if (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) || c.FilePath != e.FilePath {
 			continue
 		}
-		switch {
-		case pick == nil || hop < bestHop:
-			pick, bestHop, tied = c, hop, false
-		case hop == bestHop && c.ID != pick.ID:
-			tied = true
+		if !declaresOwner(c) {
+			continue
+		}
+		if localPick == nil {
+			localPick = c
+		} else if c.ID != localPick.ID {
+			localTied = true
 		}
 	}
-	if tied {
-		return nil
+	if localPick != nil {
+		if localTied {
+			return nil
+		}
+		return localPick
 	}
-	return pick
+	return r.nearestSolidityImported(e.FilePath, r.callerRepoPrefix(e), candidates, declaresOwner)
 }
 
 // bindSolidityCallee links e to the callee that the imports of its file lead to.
