@@ -603,10 +603,10 @@ func TestJavaAnonymousClassDoesNotTakeTheLinkOfAnother(t *testing.T) {
 			t.Run(tc.name+"/"+route, func(t *testing.T) {
 				root := t.TempDir()
 				for name, body := range map[string]string{
-					"Reader.java":     "public class Reader {\n  public Object next() { return null; }\n}\n",
-					"PeekReader.java": "public class PeekReader extends Reader {\n  @Override public Object next() { return null; }\n}\n",
-					"Task.java":       "public interface Task {\n  Object run(Reader in);\n}\n",
-					file:              class(first + second),
+					"Reader.java": "public class Reader {\n  public Object next() { return null; }\n}\n",
+					"Other.java":  "public class Other {\n  public Object next() { return null; }\n}\n",
+					"Task.java":   "public interface Task {\n  Object run(Reader in);\n}\n",
+					file:          class(first + second),
 				} {
 					writeFileMk(t, filepath.Join(root, name), body)
 				}

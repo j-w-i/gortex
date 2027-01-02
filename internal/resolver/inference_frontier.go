@@ -215,9 +215,7 @@ func (r *Resolver) frontierMemberMethodSets(
 // upgrades) InferOverridesScoped(frontier) makes, reading only the structural
 // parent edges incident to the frontier and the member methods of the types
 // they connect, instead of every member_of and parent edge of the frontier's
-// repositories. When a connected type has two member methods of one name, the
-// scoped pass keeps the one with the later edge row, an order the adjacency
-// reads do not carry; that frontier runs the scoped pass instead.
+// repositories.
 func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 	ids := sortedFrontierIDs(frontier)
 	if len(ids) == 0 {
@@ -323,8 +321,9 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 		}
 	}
 	methods := r.graph.GetNodesByIDs(methodIDs)
-	methodsByType := make(map[string]map[string]*graph.Node, len(typeIDs))
+	methodsByType := make(map[string]map[string][]*graph.Node, len(typeIDs))
 	for _, id := range typeIDs {
+		seenOnType := make(map[string]struct{})
 		for _, edge := range incoming[id] {
 			if edge == nil || edge.Kind != graph.EdgeMemberOf {
 				continue
@@ -339,18 +338,40 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 			if _, ok := methodRepos[method.RepoPrefix]; !ok {
 				continue
 			}
+			if _, dup := seenOnType[method.ID]; dup {
+				continue
+			}
+			seenOnType[method.ID] = struct{}{}
 			byName := methodsByType[id]
 			if byName == nil {
-				byName = make(map[string]*graph.Node)
+				byName = make(map[string][]*graph.Node)
 				methodsByType[id] = byName
 			}
-			if prior := byName[method.Name]; prior != nil && prior.ID != method.ID {
-				// Duplicate member names: delegate to the scoped pass so overload
-				// matching pairs every overload deterministically (#3576).
-				return r.InferOverridesScoped(frontier)
-			}
-			byName[method.Name] = method
+			byName[method.Name] = append(byName[method.Name], method)
 		}
+	}
+
+	var overloadMethods []*graph.Node
+	for _, row := range rows {
+		childMethods := methodsByType[row.from]
+		parentMethods := methodsByType[row.to]
+		if len(childMethods) == 0 || len(parentMethods) == 0 {
+			continue
+		}
+		for name, children := range childMethods {
+			parents := parentMethods[name]
+			if len(children) == 0 || len(parents) == 0 {
+				continue
+			}
+			if len(children) > 1 || len(parents) > 1 {
+				overloadMethods = append(overloadMethods, children...)
+				overloadMethods = append(overloadMethods, parents...)
+			}
+		}
+	}
+	var shapes map[string]overrideParamShape
+	if len(overloadMethods) > 0 {
+		shapes = loadOverrideParamShapes(r.graph, overloadMethods)
 	}
 
 	r.mu.Lock()
@@ -374,13 +395,29 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 		sort.Strings(names)
 		origin := overrideOrigin(row.origin)
 		for _, name := range names {
-			child, parent := childMethods[name], parentMethods[name]
-			if child == nil || parent == nil || parent.ID == child.ID {
+			children := childMethods[name]
+			parents := parentMethods[name]
+			if len(children) == 0 || len(parents) == 0 {
 				continue
 			}
-			candidates = append(candidates, overrideCandidate{from: child, to: parent, origin: origin})
-			if len(candidates) == inferenceMutationBatchSize {
-				flush()
+			if len(children) == 1 && len(parents) == 1 {
+				if parents[0].ID == children[0].ID {
+					continue
+				}
+				candidates = append(candidates, overrideCandidate{from: children[0], to: parents[0], origin: origin})
+				if len(candidates) == inferenceMutationBatchSize {
+					flush()
+				}
+				continue
+			}
+			for _, pair := range matchOverrideOverloads(children, parents, shapes) {
+				if pair.parent == nil || pair.parent.ID == pair.child.ID {
+					continue
+				}
+				candidates = append(candidates, overrideCandidate{from: pair.child, to: pair.parent, origin: origin})
+				if len(candidates) == inferenceMutationBatchSize {
+					flush()
+				}
 			}
 		}
 	}

@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"iter"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -470,5 +472,77 @@ func TestInferOverrides_Idempotent(t *testing.T) {
 	}
 	if added := r.InferOverrides(); added != 0 {
 		t.Fatalf("second run should add 0, got %d", added)
+	}
+}
+
+type noRepoScanOverrideStore struct {
+	graph.Store
+	repoScans int
+}
+
+func (s *noRepoScanOverrideStore) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
+	s.repoScans++
+	return s.Store.EdgesByKind(kind)
+}
+
+// TestInferOverridesForFrontier_OverloadedParentStaysInFrontier verifies that
+// InferOverridesForFrontier matches overloaded methods directly within the
+// frontier (parity with fresh InferOverrides) without falling back to a
+// repo-wide InferOverridesScoped scan (e.g., an anonymous subclass of Gson's
+// TypeAdapter which declares overloaded toJson/fromJson methods).
+func TestInferOverridesForFrontier_OverloadedParentStaysInFrontier(t *testing.T) {
+	build := func() (*graph.Graph, string) {
+		g := graph.New()
+		parent := &graph.Node{ID: "TypeAdapter.java::TypeAdapter", Kind: graph.KindType, Name: "TypeAdapter", Language: "java", FilePath: "TypeAdapter.java"}
+		child := &graph.Node{ID: "GraphAdapterBuilder.java::TypeAdapter$anon@93", Kind: graph.KindType, Name: "TypeAdapter$anon@93", Language: "java", FilePath: "GraphAdapterBuilder.java"}
+
+		addMethod := func(owner, id, name string, line int, params ...string) *graph.Node {
+			file := id[:strings.Index(id, "::")]
+			n := &graph.Node{ID: id, Kind: graph.KindMethod, Name: name, Language: "java", FilePath: file, StartLine: line, Meta: map[string]any{graph.MetaParamCount: len(params)}}
+			g.AddNode(n)
+			g.AddEdge(&graph.Edge{From: id, To: owner, Kind: graph.EdgeMemberOf})
+			for i, typ := range params {
+				p := &graph.Node{ID: id + "#param:" + strconv.Itoa(i), Kind: graph.KindParam, Name: "p" + strconv.Itoa(i), Language: "java", Meta: map[string]any{"position": i, "type": typ}}
+				g.AddNode(p)
+				g.AddEdge(&graph.Edge{From: p.ID, To: id, Kind: graph.EdgeParamOf})
+			}
+			return n
+		}
+		g.AddNode(parent)
+		g.AddNode(child)
+		addMethod(parent.ID, "TypeAdapter.java::TypeAdapter.read", "read", 10, "JsonReader")
+		addMethod(parent.ID, "TypeAdapter.java::TypeAdapter.toJson", "toJson", 20, "T")
+		addMethod(parent.ID, "TypeAdapter.java::TypeAdapter.toJson_L30", "toJson", 30, "Writer", "T")
+		addMethod(child.ID, "GraphAdapterBuilder.java::TypeAdapter$anon@93.read", "read", 143, "JsonReader")
+		addMethod(child.ID, "GraphAdapterBuilder.java::TypeAdapter$anon@93.toJson", "toJson", 150, "Writer", "T")
+		g.AddEdge(&graph.Edge{From: child.ID, To: parent.ID, Kind: graph.EdgeExtends, Origin: graph.OriginASTResolved})
+		return g, child.ID
+	}
+	collect := func(g graph.Store) []string {
+		var out []string
+		for e := range g.EdgesByKind(graph.EdgeOverrides) {
+			out = append(out, e.From+"->"+e.To)
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	fresh, _ := build()
+	freshAdded := New(fresh).InferOverrides()
+	want := collect(fresh)
+
+	frontierGraph, childID := build()
+	guarded := &noRepoScanOverrideStore{Store: frontierGraph}
+	frontierAdded := New(guarded).InferOverridesForFrontier(map[string]bool{childID: true})
+	got := collect(frontierGraph)
+
+	if guarded.repoScans != 0 {
+		t.Fatalf("InferOverridesForFrontier fell back to repo-wide EdgesByKind scan %d times", guarded.repoScans)
+	}
+	if freshAdded != 2 || frontierAdded != 2 {
+		t.Fatalf("added fresh=%d frontier=%d, want 2/2", freshAdded, frontierAdded)
+	}
+	if !slices.Equal(want, got) {
+		t.Fatalf("overrides mismatch:\n  fresh:    %v\n  frontier: %v", want, got)
 	}
 }
